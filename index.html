@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Login · StowFlex MailBaaz</title>
+  <meta name="robots" content="noindex">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath d='M44 4 4 21.5l15 5.5' fill='%2322c55e'/%3E%3Cpath d='M44 4 19 27l3 15 7.5-9.5' fill='%2316a34a'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="login-wrap">
+    <section class="login-brand">
+      <div>
+        <div class="brand" id="brand"></div>
+        <h1>Your Campaigns.<br>Your Reach.<br>Your Control.</h1>
+        <p>Plan, approve and send business email campaigns from one secure workspace - with live quota tracking, replies and bounce management.</p>
+        <div class="feat" id="feat"></div>
+      </div>
+      <small style="color:#8fbaa2">© <span id="yr"></span> StowFlex · Authorised users only</small>
+      <svg class="plane" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>
+    </section>
+
+    <section class="login-form-side">
+      <form class="login-card" id="form" autocomplete="on" novalidate>
+        <h2>Welcome back</h2>
+        <div class="sub">Sign in to your MailBaaz account</div>
+        <div id="msg"></div>
+        <div class="field">
+          <label for="username">Username</label>
+          <input type="text" id="username" autocomplete="username" required autofocus>
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <div class="pw-wrap">
+            <input type="password" id="password" autocomplete="current-password" required>
+            <button type="button" id="toggle">Show</button>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-lg" style="width:100%" id="submit" type="submit">Sign in</button>
+        <p class="hint" style="text-align:center;margin-top:18px">No account? Ask your MailBaaz admin to create one for you.</p>
+      </form>
+    </section>
+  </div>
+
+  <script src="assets/js/config.js"></script>
+  <script src="assets/js/api.js"></script>
+  <script src="assets/js/local-backend.js"></script>
+  <script src="assets/js/ui.js"></script>
+  <script>
+    (function () {
+      if (Session.get()) { location.replace('app.html'); return; }
+      document.getElementById('yr').textContent = new Date().getFullYear();
+      document.getElementById('brand').innerHTML = UI.LOGO + '<div><div class="b1">StowFlex</div><div class="b2">MailBaaz</div></div>';
+      document.getElementById('feat').innerHTML = ['Admin-approved manual sending', 'Live Gmail quota protection', 'Replies & bounces in one place', 'Role-based team access']
+        .map(t => '<div>' + UI.icon('check') + t + '</div>').join('');
+      const msg = document.getElementById('msg');
+      const flash = sessionStorage.getItem('mailbaaz_msg');
+      if (flash) { msg.innerHTML = '<div class="alert alert-info">' + UI.esc(flash) + '</div>'; sessionStorage.removeItem('mailbaaz_msg'); }
+      if (!isLocalMode() && !/^https?:/.test(MAILBAAZ_CONFIG.API_URL)) msg.innerHTML = '<div class="alert alert-warn">Setup needed: paste your Apps Script Web App URL into <code>assets/js/config.js</code>.</div>';
+      else if (isLocalMode()) msg.innerHTML = '<div class="alert alert-info"><b>Local mode</b> - runs fully in this browser, emails are <b>not</b> really sent.<br>Login: <b>admin</b> / <b>Admin1234</b><br><span class="hint">For real sending, paste your Apps Script URL in <code>assets/js/config.js</code>.</span></div>';
+
+      const pw = document.getElementById('password');
+      document.getElementById('toggle').onclick = e => {
+        pw.type = pw.type === 'password' ? 'text' : 'password';
+        e.target.textContent = pw.type === 'password' ? 'Show' : 'Hide';
+      };
+      document.getElementById('form').onsubmit = async e => {
+        e.preventDefault();
+        const btn = document.getElementById('submit');
+        const username = document.getElementById('username').value.trim();
+        if (!username || !pw.value) { msg.innerHTML = UI.errorBox('Enter your username and password.'); return; }
+        btn.disabled = true; btn.innerHTML = '<span class="spinner white"></span> Signing in…';
+        msg.innerHTML = '';
+        try {
+          const r = await api('login', { username, password: pw.value }, { noRedirect: true });
+          Session.set({ token: r.token, expiresAt: r.expiresAt, user: r.user });
+          location.replace('app.html');
+        } catch (err) {
+          msg.innerHTML = UI.errorBox(err.message);
+          btn.disabled = false; btn.textContent = 'Sign in';
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

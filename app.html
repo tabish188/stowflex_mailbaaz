@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StowFlex MailBaaz</title>
+  <meta name="robots" content="noindex">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath d='M44 4 4 21.5l15 5.5' fill='%2322c55e'/%3E%3Cpath d='M44 4 19 27l3 15 7.5-9.5' fill='%2316a34a'/%3E%3C/svg%3E">
+  <script src="assets/js/config.js"></script>
+  <script src="assets/js/api.js"></script>
+  <script src="assets/js/local-backend.js"></script>
+  <script>if (!Session.get()) location.replace('index.html');</script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand" id="sbBrand"></div>
+      <div class="tag">Email Campaign Manager</div>
+      <nav class="nav" id="nav"></nav>
+    </aside>
+    <div class="backdrop hidden" id="backdrop"></div>
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn hamburger" id="hamb" aria-label="Menu"></button>
+        <div class="grow" id="greet"></div>
+        <div class="acct-pill" id="acct" title="Central sending account"></div>
+        <a class="icon-btn" href="#/inbox" id="bell" title="Replies"></a>
+        <div class="user-chip" id="userChip"></div>
+      </header>
+      <div id="view"></div>
+    </main>
+  </div>
+  <div id="toasts"></div>
+
+  <script src="assets/js/ui.js"></script>
+  <script src="assets/js/builder.js"></script>
+  <script src="assets/js/app.js"></script>
+  <script src="assets/js/pages-main.js"></script>
+  <script src="assets/js/pages-campaigns.js"></script>
+  <script src="assets/js/pages-data.js"></script>
+  <script src="assets/js/pages-admin.js"></script>
+  <script>App.start();</script>
+</body>
+</html>
