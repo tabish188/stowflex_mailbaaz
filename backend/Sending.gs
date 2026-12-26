@@ -2,6 +2,8 @@
 
 const SEND_MUTEX_KEY = 'SEND_MUTEX';
 const SEND_MUTEX_TTL = 7 * 60 * 1000;
+// Contacts saved to the sheet together. Bigger = faster, but a crash leaves up to this many contacts "unconfirmed".
+const SEND_CHUNK = 10;
 
 function acquireSendMutex_(user, campaignId) {
   const lock = LockService.getScriptLock();
@@ -84,8 +86,18 @@ function sendBatchLocked_(p, user) {
   let logs = [];
   const startIso = nowIso_();
 
+  let writes = [];
   function write(c, status, sentAt, err) {
-    sheet.getRange(c._row, CONTACT_COL.Status, 1, 5).setValues([[status, sentAt, batchId, cell_(err), nowIso_()]]);
+    writes.push({ row: c._row, vals: [status, sentAt, batchId, cell_(err), nowIso_()] });
+  }
+  /** Saves queued contact rows, one sheet call per block of neighbouring rows. */
+  function flushWrites() {
+    const w = writes.sort(function (a, b) { return a.row - b.row; });
+    writes = [];
+    for (let a = 0, b; a < w.length; a = b) {
+      for (b = a + 1; b < w.length && w[b].row === w[b - 1].row + 1; b++) { }
+      sheet.getRange(w[a].row, CONTACT_COL.Status, b - a, 5).setValues(w.slice(a, b).map(function (x) { return x.vals; }));
+    }
   }
   function log(c, status, err) {
     logs.push({ LogID: newId_('LOG'), BatchID: batchId, CampaignID: camp.CampaignID, ContactID: c.ContactID,
@@ -97,53 +109,70 @@ function sendBatchLocked_(p, user) {
     withWriteLock_(function () { appendRows_('EmailLogs', chunk); });
   }
 
-  for (let i = 0; i < pending.length; i++) {
-    const c = pending[i];
+  const TIME_LIMIT = 'Time limit (click Send Next Batch again to continue)';
+  let i = 0, stopped = false, quotaCheckAt = 50;
+  while (i < pending.length && !stopped) {
     if (sent >= limit) { stopReason = 'Batch size reached'; break; }
-    if (Date.now() - started > maxMs) { stopReason = 'Time limit (click Send Next Batch again to continue)'; break; }
-    processed++;
-    const email = normEmail_(c.Email);
-    if (ex.unsub[email]) { write(c, 'Unsubscribed', '', 'Excluded: unsubscribed'); skipped++; continue; }
-    if (ex.hard[email]) {
-      write(c, 'Failed', '', 'Excluded: previous hard bounce'); skipped++; continue;
-    }
-    if (!isEmail_(email)) { write(c, 'Failed', '', 'Invalid email address'); failed++; log(c, 'Failed', 'Invalid email'); continue; }
-    if (alreadySent[email]) { write(c, 'Failed', '', 'Duplicate address in campaign – not sent'); skipped++; continue; }
-
-    if (sent > 0 && sent % 50 === 0) {
+    if (Date.now() - started > maxMs) { stopReason = TIME_LIMIT; break; }
+    if (sent >= quotaCheckAt) {
+      quotaCheckAt = sent + 50;
       let r = 0;
       try { r = MailApp.getRemainingDailyQuota(); } catch (e) { }
-      if (r <= 0) { processed--; stopReason = 'Gmail quota exhausted'; break; }
+      if (r <= 0) { stopReason = 'Gmail quota exhausted'; break; }
     }
 
-    // 1) mark in-flight and make sure it's persisted before sending
-    write(c, 'Sending', '', '');
-    SpreadsheetApp.flush();
-    alreadySent[email] = true;
-    // 2) send
-    try {
-      const unsubUrl = unsubBase ? unsubBase + '?action=unsubscribe&c=' + encodeURIComponent(c.ContactID) + '&t=' + unsubToken_(c.ContactID) : '';
-      const html = renderEmail_(camp.HtmlContent, c, unsubUrl, st, true);
-      const opts = {}; Object.keys(opts0).forEach(function (k) { opts[k] = opts0[k]; });
-      opts.htmlBody = html;
-      GmailApp.sendEmail(c.Email, renderText_(camp.Subject, c, unsubUrl), htmlToText_(html), opts);
-      // 3) confirm
-      write(c, 'Sent', nowIso_(), '');
-      sent++;
-      log(c, 'Sent', '');
-    } catch (err) {
-      const msg = String(err && err.message || err);
-      if (/too many times|quota|limit exceeded|rate limit/i.test(msg)) {
-        write(c, 'Pending', '', '');               // nothing went out → safe to retry later
-        alreadySent[email] = false;
-        processed--;
-        stopReason = 'Gmail quota / rate limit reached';
-        break;
-      }
-      write(c, 'Failed', '', msg.slice(0, 500));
-      failed++;
-      log(c, 'Failed', msg.slice(0, 500));
+    // 1) pick the next few contacts, leaving out anyone who must not be emailed
+    const chunk = [];
+    while (i < pending.length && chunk.length < SEND_CHUNK && sent + chunk.length < limit) {
+      const c = pending[i++];
+      const email = normEmail_(c.Email);
+      processed++;
+      if (ex.unsub[email]) { write(c, 'Unsubscribed', '', 'Excluded: unsubscribed'); skipped++; continue; }
+      if (ex.hard[email]) { write(c, 'Failed', '', 'Excluded: previous hard bounce'); skipped++; continue; }
+      if (!isEmail_(email)) { write(c, 'Failed', '', 'Invalid email address'); failed++; log(c, 'Failed', 'Invalid email'); continue; }
+      if (alreadySent[email]) { write(c, 'Failed', '', 'Duplicate address in campaign – not sent'); skipped++; continue; }
+      alreadySent[email] = true;
+      chunk.push(c);
     }
+
+    // 2) mark them in-flight and make sure it's persisted before sending
+    chunk.forEach(function (c) { write(c, 'Sending', '', ''); });
+    flushWrites();
+    SpreadsheetApp.flush();
+
+    // 3) send, then save the results together
+    try {
+      for (let j = 0; j < chunk.length; j++) {
+        const c = chunk[j];
+        let stopNow = Date.now() - started > maxMs ? TIME_LIMIT : '';
+        if (!stopNow) {
+          try {
+            const unsubUrl = unsubBase ? unsubBase + '?action=unsubscribe&c=' + encodeURIComponent(c.ContactID) + '&t=' + unsubToken_(c.ContactID) : '';
+            const html = renderEmail_(camp.HtmlContent, c, unsubUrl, st, true);
+            const opts = {}; Object.keys(opts0).forEach(function (k) { opts[k] = opts0[k]; });
+            opts.htmlBody = html;
+            GmailApp.sendEmail(c.Email, renderText_(camp.Subject, c, unsubUrl), htmlToText_(html), opts);
+            write(c, 'Sent', nowIso_(), '');
+            sent++;
+            log(c, 'Sent', '');
+          } catch (err) {
+            const msg = String(err && err.message || err);
+            if (/too many times|quota|limit exceeded|rate limit/i.test(msg)) stopNow = 'Gmail quota / rate limit reached';
+            else {
+              write(c, 'Failed', '', msg.slice(0, 500));
+              failed++;
+              log(c, 'Failed', msg.slice(0, 500));
+            }
+          }
+        }
+        if (stopNow) {   // nothing went out for this one and the rest → safe to send later
+          chunk.slice(j).forEach(function (x) { write(x, 'Pending', '', ''); processed--; });
+          stopReason = stopNow;
+          stopped = true;
+          break;
+        }
+      }
+    } finally { flushWrites(); }
     if (logs.length >= 100) flushLogs();
   }
   SpreadsheetApp.flush();

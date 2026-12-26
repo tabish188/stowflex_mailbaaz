@@ -3,9 +3,13 @@
 const ROLES = { ADMIN: 'Admin', MANAGER: 'Campaign Manager', VIEWER: 'Viewer' };
 const ALL_ROLES = [ROLES.ADMIN, ROLES.MANAGER, ROLES.VIEWER];
 
+var _secrets = {};   // per run, so sending does not re-read them for every email
+
 function secret_(key) {
+  if (_secrets[key]) return _secrets[key];
   const v = PropertiesService.getScriptProperties().getProperty(key);
   if (!v) throw appErr_('Server secrets missing. Run MailBaaz → Setup / Repair Database.', 500);
+  _secrets[key] = v;
   return v;
 }
 

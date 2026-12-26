@@ -226,9 +226,13 @@ function logActivity_(user, action, details) {
 const ROLES = { ADMIN: 'Admin', MANAGER: 'Campaign Manager', VIEWER: 'Viewer' };
 const ALL_ROLES = [ROLES.ADMIN, ROLES.MANAGER, ROLES.VIEWER];
 
+var _secrets = {};   // per run, so sending does not re-read them for every email
+
 function secret_(key) {
+  if (_secrets[key]) return _secrets[key];
   const v = PropertiesService.getScriptProperties().getProperty(key);
   if (!v) throw appErr_('Server secrets missing. Run MailBaaz → Setup / Repair Database.', 500);
+  _secrets[key] = v;
   return v;
 }
 
@@ -645,7 +649,7 @@ function apiDashboard(p, user) {
   });
   finishStats_(s);
   const replies = readTable_('Replies').filter(function (r) { return canSee_(vis, r.CampaignID); });
-  const bounces = readTable_('Bounces').filter(function (r) { return canSee_(vis, r.CampaignID); });
+  const bounces = uniqueBounces_(readTable_('Bounces').filter(function (r) { return canSee_(vis, r.CampaignID); }));
   const unsubs = readTable_('Unsubscribes').filter(function (r) { return vis === null || canSee_(vis, r.CampaignID); });
 
   const usage = usageMap_();
@@ -699,7 +703,8 @@ function apiReports(p, user) {
   finishStats_(t);
   const days = Math.min(365, Math.max(7, num_(p.days, 30)));
   const bounceTypes = { Hard: 0, Soft: 0 };
-  readTable_('Bounces').forEach(function (b) { if (canSee_(vis, b.CampaignID)) bounceTypes[b.Type] = (bounceTypes[b.Type] || 0) + 1; });
+  uniqueBounces_(readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); }))
+    .forEach(function (b) { bounceTypes[b.Type] = (bounceTypes[b.Type] || 0) + 1; });
   return { campaigns: camps, totals: t, series: dailySeries_(usageMap_(), days), bounceTypes: bounceTypes };
 }
 
@@ -1121,9 +1126,20 @@ function bounceLite_(b) {
     type: b.Type, reason: b.Reason, bouncedAt: b.BouncedAt };
 }
 
+/** One row per contact: a delay notice followed by a failure notice is still one bounce. Hard wins, then the latest. */
+function uniqueBounces_(rows) {
+  const best = {};
+  rows.forEach(function (b) {
+    const k = b.ContactID || (b.CampaignID + '|' + normEmail_(b.Email));
+    const x = best[k];
+    if (!x || (b.Type === 'Hard' && x.Type !== 'Hard') || (b.Type === x.Type && b.BouncedAt > x.BouncedAt)) best[k] = b;
+  });
+  return Object.keys(best).map(function (k) { return best[k]; });
+}
+
 function apiListBounces(p, user) {
   const vis = visibleCampaignSet_(user);
-  let rows = readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); });
+  let rows = uniqueBounces_(readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); }));
   if (p.type) rows = rows.filter(function (b) { return b.Type === p.type; });
   if (p.q) {
     const q = String(p.q).toLowerCase();
@@ -1134,6 +1150,7 @@ function apiListBounces(p, user) {
   rows.forEach(function (b) { counts[b.Type] = (counts[b.Type] || 0) + 1; });
   const page = paginate_(rows, p.page, p.pageSize || 25);
   page.items = page.items.map(bounceLite_);
+  page.lastSyncAt = getSettings_().lastSyncAt;
   page.counts = counts;
   return page;
 }
@@ -1238,6 +1255,8 @@ function apiRemoveSyncTrigger(p, user) {
 
 const SEND_MUTEX_KEY = 'SEND_MUTEX';
 const SEND_MUTEX_TTL = 7 * 60 * 1000;
+// Contacts saved to the sheet together. Bigger = faster, but a crash leaves up to this many contacts "unconfirmed".
+const SEND_CHUNK = 10;
 
 function acquireSendMutex_(user, campaignId) {
   const lock = LockService.getScriptLock();
@@ -1320,8 +1339,18 @@ function sendBatchLocked_(p, user) {
   let logs = [];
   const startIso = nowIso_();
 
+  let writes = [];
   function write(c, status, sentAt, err) {
-    sheet.getRange(c._row, CONTACT_COL.Status, 1, 5).setValues([[status, sentAt, batchId, cell_(err), nowIso_()]]);
+    writes.push({ row: c._row, vals: [status, sentAt, batchId, cell_(err), nowIso_()] });
+  }
+  /** Saves queued contact rows, one sheet call per block of neighbouring rows. */
+  function flushWrites() {
+    const w = writes.sort(function (a, b) { return a.row - b.row; });
+    writes = [];
+    for (let a = 0, b; a < w.length; a = b) {
+      for (b = a + 1; b < w.length && w[b].row === w[b - 1].row + 1; b++) { }
+      sheet.getRange(w[a].row, CONTACT_COL.Status, b - a, 5).setValues(w.slice(a, b).map(function (x) { return x.vals; }));
+    }
   }
   function log(c, status, err) {
     logs.push({ LogID: newId_('LOG'), BatchID: batchId, CampaignID: camp.CampaignID, ContactID: c.ContactID,
@@ -1333,53 +1362,70 @@ function sendBatchLocked_(p, user) {
     withWriteLock_(function () { appendRows_('EmailLogs', chunk); });
   }
 
-  for (let i = 0; i < pending.length; i++) {
-    const c = pending[i];
+  const TIME_LIMIT = 'Time limit (click Send Next Batch again to continue)';
+  let i = 0, stopped = false, quotaCheckAt = 50;
+  while (i < pending.length && !stopped) {
     if (sent >= limit) { stopReason = 'Batch size reached'; break; }
-    if (Date.now() - started > maxMs) { stopReason = 'Time limit (click Send Next Batch again to continue)'; break; }
-    processed++;
-    const email = normEmail_(c.Email);
-    if (ex.unsub[email]) { write(c, 'Unsubscribed', '', 'Excluded: unsubscribed'); skipped++; continue; }
-    if (ex.hard[email]) {
-      write(c, 'Failed', '', 'Excluded: previous hard bounce'); skipped++; continue;
-    }
-    if (!isEmail_(email)) { write(c, 'Failed', '', 'Invalid email address'); failed++; log(c, 'Failed', 'Invalid email'); continue; }
-    if (alreadySent[email]) { write(c, 'Failed', '', 'Duplicate address in campaign – not sent'); skipped++; continue; }
-
-    if (sent > 0 && sent % 50 === 0) {
+    if (Date.now() - started > maxMs) { stopReason = TIME_LIMIT; break; }
+    if (sent >= quotaCheckAt) {
+      quotaCheckAt = sent + 50;
       let r = 0;
       try { r = MailApp.getRemainingDailyQuota(); } catch (e) { }
-      if (r <= 0) { processed--; stopReason = 'Gmail quota exhausted'; break; }
+      if (r <= 0) { stopReason = 'Gmail quota exhausted'; break; }
     }
 
-    // 1) mark in-flight and make sure it's persisted before sending
-    write(c, 'Sending', '', '');
-    SpreadsheetApp.flush();
-    alreadySent[email] = true;
-    // 2) send
-    try {
-      const unsubUrl = unsubBase ? unsubBase + '?action=unsubscribe&c=' + encodeURIComponent(c.ContactID) + '&t=' + unsubToken_(c.ContactID) : '';
-      const html = renderEmail_(camp.HtmlContent, c, unsubUrl, st, true);
-      const opts = {}; Object.keys(opts0).forEach(function (k) { opts[k] = opts0[k]; });
-      opts.htmlBody = html;
-      GmailApp.sendEmail(c.Email, renderText_(camp.Subject, c, unsubUrl), htmlToText_(html), opts);
-      // 3) confirm
-      write(c, 'Sent', nowIso_(), '');
-      sent++;
-      log(c, 'Sent', '');
-    } catch (err) {
-      const msg = String(err && err.message || err);
-      if (/too many times|quota|limit exceeded|rate limit/i.test(msg)) {
-        write(c, 'Pending', '', '');               // nothing went out → safe to retry later
-        alreadySent[email] = false;
-        processed--;
-        stopReason = 'Gmail quota / rate limit reached';
-        break;
-      }
-      write(c, 'Failed', '', msg.slice(0, 500));
-      failed++;
-      log(c, 'Failed', msg.slice(0, 500));
+    // 1) pick the next few contacts, leaving out anyone who must not be emailed
+    const chunk = [];
+    while (i < pending.length && chunk.length < SEND_CHUNK && sent + chunk.length < limit) {
+      const c = pending[i++];
+      const email = normEmail_(c.Email);
+      processed++;
+      if (ex.unsub[email]) { write(c, 'Unsubscribed', '', 'Excluded: unsubscribed'); skipped++; continue; }
+      if (ex.hard[email]) { write(c, 'Failed', '', 'Excluded: previous hard bounce'); skipped++; continue; }
+      if (!isEmail_(email)) { write(c, 'Failed', '', 'Invalid email address'); failed++; log(c, 'Failed', 'Invalid email'); continue; }
+      if (alreadySent[email]) { write(c, 'Failed', '', 'Duplicate address in campaign – not sent'); skipped++; continue; }
+      alreadySent[email] = true;
+      chunk.push(c);
     }
+
+    // 2) mark them in-flight and make sure it's persisted before sending
+    chunk.forEach(function (c) { write(c, 'Sending', '', ''); });
+    flushWrites();
+    SpreadsheetApp.flush();
+
+    // 3) send, then save the results together
+    try {
+      for (let j = 0; j < chunk.length; j++) {
+        const c = chunk[j];
+        let stopNow = Date.now() - started > maxMs ? TIME_LIMIT : '';
+        if (!stopNow) {
+          try {
+            const unsubUrl = unsubBase ? unsubBase + '?action=unsubscribe&c=' + encodeURIComponent(c.ContactID) + '&t=' + unsubToken_(c.ContactID) : '';
+            const html = renderEmail_(camp.HtmlContent, c, unsubUrl, st, true);
+            const opts = {}; Object.keys(opts0).forEach(function (k) { opts[k] = opts0[k]; });
+            opts.htmlBody = html;
+            GmailApp.sendEmail(c.Email, renderText_(camp.Subject, c, unsubUrl), htmlToText_(html), opts);
+            write(c, 'Sent', nowIso_(), '');
+            sent++;
+            log(c, 'Sent', '');
+          } catch (err) {
+            const msg = String(err && err.message || err);
+            if (/too many times|quota|limit exceeded|rate limit/i.test(msg)) stopNow = 'Gmail quota / rate limit reached';
+            else {
+              write(c, 'Failed', '', msg.slice(0, 500));
+              failed++;
+              log(c, 'Failed', msg.slice(0, 500));
+            }
+          }
+        }
+        if (stopNow) {   // nothing went out for this one and the rest → safe to send later
+          chunk.slice(j).forEach(function (x) { write(x, 'Pending', '', ''); processed--; });
+          stopReason = stopNow;
+          stopped = true;
+          break;
+        }
+      }
+    } finally { flushWrites(); }
     if (logs.length >= 100) flushLogs();
   }
   SpreadsheetApp.flush();
@@ -1558,6 +1604,34 @@ function bounceReason_(text) {
   return (hit.slice(0, 3).join(' | ') || lines.slice(0, 3).join(' ')).slice(0, 500);
 }
 
+/**
+ * True when a message is clearly older than our email. SentAt is saved just after Gmail accepts the email and
+ * Gmail dates have no milliseconds, so an instant bounce can look slightly older than the send. Allow 10 minutes.
+ */
+function beforeSend_(date, sentAt) {
+  return date.getTime() < new Date(sentAt).getTime() - 10 * 60 * 1000;
+}
+
+/** Addresses we emailed that this failure notice is about: header first, then the text, then the raw message. */
+function bouncedAddresses_(m, body, sentMap, mine) {
+  const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  function pick(text) {
+    const out = {};
+    (String(text || '').match(EMAIL) || []).map(normEmail_).forEach(function (e) { if (sentMap[e] && !mine[e]) out[e] = true; });
+    return out;
+  }
+  let hdr = '';
+  try { hdr = m.getHeader('X-Failed-Recipients') || ''; } catch (e) { }
+  let found = pick(hdr);
+  if (!Object.keys(found).length) found = pick(body);
+  if (!Object.keys(found).length) {
+    let raw = '';
+    try { raw = String(m.getRawContent() || '').slice(0, 200000); } catch (e) { }
+    found = pick((raw.match(/^(?:Final-Recipient|Original-Recipient|X-Failed-Recipients|To)[ \t]*:.*(?:\r?\n[ \t].*)*/gim) || []).join('\n'));
+  }
+  return found;
+}
+
 function syncMailbox_() {
   const cache = CacheService.getScriptCache();
   if (cache.get('sync_running')) throw appErr_('A mailbox sync is already running. Please wait a minute.', 409);
@@ -1581,20 +1655,58 @@ function syncMailbox_() {
       return { newReplies: 0, newBounces: 0, scanned: 0, message: 'Nothing has been sent yet.' };
     }
 
-    const seenReply = {}, seenBounce = {};
+    const seenReply = {}, seenBounce = {}, seenBounceMsg = {};
     readTable_('Replies', true).forEach(function (r) { seenReply[r.MessageID] = true; });
-    readTable_('Bounces', true).forEach(function (b) { seenBounce[b.MessageID + '|' + normEmail_(b.Email)] = true; });
+    readTable_('Bounces', true).forEach(function (b) { seenBounce[b.MessageID + '|' + normEmail_(b.Email)] = true; seenBounceMsg[b.MessageID] = true; });
 
     const newReplies = [], newBounces = [];
     let scanned = 0;
+    // stop reading in time to save what was found (Apps Script kills a run at 6 minutes)
+    const syncStarted = Date.now();
+    function outOfTime() { return Date.now() - syncStarted > 240000; }
     const now = nowIso_();
+
+    // ---- Bounces
+    const bq = 'newer_than:' + days + 'd (from:mailer-daemon OR from:postmaster OR subject:"Delivery Status Notification" ' +
+      'OR subject:Undeliverable OR subject:"Mail delivery failed" OR subject:"Undelivered Mail")';
+    for (let start = 0; start < 1000 && !outOfTime(); start += 100) {
+      const threads = GmailApp.search(bq, start, 100);
+      const msgs = threads.length ? GmailApp.getMessagesForThreads(threads) : [];
+      threads.forEach(function (th, ti) {
+        if (outOfTime()) return;
+        msgs[ti].forEach(function (m) {
+          scanned++;
+          if (seenBounceMsg[m.getId()]) return;         // already recorded
+          const fromRaw = String(m.getFrom()).toLowerCase();
+          const subj = String(m.getSubject() || '');
+          const isDsn = /mailer-daemon|postmaster/.test(fromRaw) ||
+            /(delivery status notification|undeliverable|mail delivery failed|undelivered mail|returned mail)/i.test(subj);
+          if (!isDsn) return;
+          const body = String(m.getPlainBody() || '');
+          const uniq = bouncedAddresses_(m, body, sentMap, mine);
+          const when = m.getDate().toISOString();
+          Object.keys(uniq).forEach(function (e) {
+            const key = m.getId() + '|' + e;
+            if (seenBounce[key]) return;
+            const c = sentMap[e];
+            if (beforeSend_(m.getDate(), c.SentAt)) return;
+            seenBounce[key] = true;
+            newBounces.push({ BounceID: newId_('BNC'), MessageID: m.getId(), Email: e, CampaignID: c.CampaignID,
+              ContactID: c.ContactID, Type: classifyBounce_(body), Reason: bounceReason_(body), BouncedAt: when, SyncedAt: now });
+          });
+        });
+      });
+      if (threads.length < 100) break;
+    }
 
     // ---- Replies
     const rq = 'in:inbox newer_than:' + days + 'd -from:me -from:mailer-daemon -from:postmaster';
-    for (let start = 0; start < 300; start += 100) {
+    for (let start = 0; start < 300 && !outOfTime(); start += 100) {
       const threads = GmailApp.search(rq, start, 100);
-      threads.forEach(function (th) {
-        th.getMessages().forEach(function (m) {
+      const msgs = threads.length ? GmailApp.getMessagesForThreads(threads) : [];
+      threads.forEach(function (th, ti) {
+        if (outOfTime()) return;
+        msgs[ti].forEach(function (m) {
           scanned++;
           const id = m.getId();
           if (seenReply[id]) return;
@@ -1603,47 +1715,11 @@ function syncMailbox_() {
           const c = sentMap[from];
           if (!c) return;
           const when = m.getDate();
-          if (when.toISOString() < c.SentAt) return;   // older than our email → not a reply to us
+          if (beforeSend_(when, c.SentAt)) return;   // older than our email → not a reply to us
           seenReply[id] = true;
           newReplies.push({ ReplyID: newId_('RPL'), MessageID: id, ThreadID: th.getId(), CampaignID: c.CampaignID,
             ContactID: c.ContactID, FromEmail: from, ToEmail: parseEmail_(m.getTo()) || me, Subject: m.getSubject(),
             Body: String(m.getPlainBody() || '').slice(0, 40000), ReceivedAt: when.toISOString(), SyncedAt: now, Read: 'false' });
-        });
-      });
-      if (threads.length < 100) break;
-    }
-
-    // ---- Bounces
-    const bq = 'newer_than:' + days + 'd (from:mailer-daemon OR from:postmaster OR subject:"Delivery Status Notification" ' +
-      'OR subject:Undeliverable OR subject:"Mail delivery failed" OR subject:"Undelivered Mail")';
-    for (let start = 0; start < 300; start += 100) {
-      const threads = GmailApp.search(bq, start, 100);
-      threads.forEach(function (th) {
-        th.getMessages().forEach(function (m) {
-          scanned++;
-          const fromRaw = String(m.getFrom()).toLowerCase();
-          const subj = String(m.getSubject() || '');
-          const isDsn = /mailer-daemon|postmaster/.test(fromRaw) ||
-            /(delivery status notification|undeliverable|mail delivery failed|undelivered mail|returned mail)/i.test(subj);
-          if (!isDsn) return;
-          const body = String(m.getPlainBody() || '');
-          let candidates = [];
-          let hdr = '';
-          try { hdr = m.getHeader('X-Failed-Recipients') || ''; } catch (e) { }
-          if (hdr) candidates = hdr.split(/[,\s]+/).map(normEmail_);
-          else candidates = (body.match(/[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []).map(normEmail_);
-          const uniq = {};
-          candidates.forEach(function (e) { if (e && sentMap[e] && !mine[e]) uniq[e] = true; });
-          const when = m.getDate().toISOString();
-          Object.keys(uniq).forEach(function (e) {
-            const key = m.getId() + '|' + e;
-            if (seenBounce[key]) return;
-            const c = sentMap[e];
-            if (when < c.SentAt) return;
-            seenBounce[key] = true;
-            newBounces.push({ BounceID: newId_('BNC'), MessageID: m.getId(), Email: e, CampaignID: c.CampaignID,
-              ContactID: c.ContactID, Type: classifyBounce_(body), Reason: bounceReason_(body), BouncedAt: when, SyncedAt: now });
-          });
         });
       });
       if (threads.length < 100) break;

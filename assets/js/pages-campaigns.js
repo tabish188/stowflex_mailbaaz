@@ -207,6 +207,7 @@
     if (pm.admin && ['Approved', 'In Progress'].indexOf(c.status) >= 0) act.push('<button class="btn" id="aPause">' + icon('pause') + 'Pause</button>');
     if (pm.admin && c.status === 'Paused') act.push('<button class="btn" id="aResume">' + icon('play') + 'Resume</button>');
     if (pm.admin) act.push('<button class="btn" id="aTest">' + icon('mail') + 'Send Test</button>');
+    if (pm.admin && s.sent) act.push('<button class="btn" id="aBnc">' + icon('bounce') + 'Check Bounces</button>');
     if (pm.admin && s.failed) act.push('<button class="btn" id="aRetry">' + icon('refresh') + 'Retry Failed</button>');
     if (pm.admin && c.status !== 'Archived') act.push('<button class="btn btn-danger" id="aDel">' + icon('trash') + (s.sent ? 'Archive' : 'Delete') + '</button>');
 
@@ -299,18 +300,55 @@
       } }] });
       window.ContactUploader(m.root.querySelector('#mu'), x => parsed = x);
     });
+    /* Reads bounce notices from the central mailbox, then returns this campaign's up-to-date totals */
+    const checkBounces = async () => { await api('syncMailbox'); return (await api('getCampaign', { campaignId: c.campaignId })).stats; };
+    const bounceText = x => n(x.bounced) + ' bounced out of ' + n(x.sent) + ' sent (' + n(x.hardBounced) + ' hard). Delivery rate ' + pct(x.deliveryRate) + '.';
+    on('aBnc', async () => {
+      const b = view.querySelector('#aBnc');
+      b.disabled = true; b.innerHTML = '<span class="spinner"></span> Checking…';
+      try { const x = await checkBounces(); UI.toast(bounceText(x), 'ok'); if (App.alive(seq)) reload(); }
+      catch (e) { UI.toast(e.message, 'err'); b.disabled = false; b.innerHTML = icon('bounce') + 'Check Bounces'; }
+    });
     on('sendBtn', async () => {
       const req = Math.max(1, Math.min(Number(view.querySelector('#bsize').value) || defaultBatch, quota.appDailyCap));
       const will = Math.min(req, quota.remaining, targetLeft, s.pending);
       const ok = await UI.confirmBox('Send next batch', '<p>You are about to send <b>up to ' + n(will) + ' emails</b> for <b>' + esc(c.name) + '</b> from <b>' + esc(quota.account) + '</b>.</p>' +
-        '<ul class="muted"><li>Quota left today: ' + n(quota.remaining) + '</li><li>Already-sent contacts are never emailed again.</li><li>Large batches take a few minutes - if Apps Script\'s time limit is hit, the batch stops safely and you click again.</li></ul><p><b>This cannot be undone.</b></p>', 'Send now');
+        '<ul class="muted"><li>Quota left today: ' + n(quota.remaining) + '</li><li>Already-sent contacts are never emailed again.</li><li>Large batches run in several rounds of about 5 minutes. MailBaaz continues by itself until this batch is done.</li></ul><p><b>This cannot be undone.</b></p>', 'Send now');
       if (!ok) return;
-      const done = UI.overlay('<h2>Sending batch…</h2><div class="muted">Please keep this tab open. This can take up to 5 minutes.</div>');
-      let r;
-      try { r = await api('sendBatch', { campaignId: c.campaignId, batchSize: req }); }
-      catch (e) { done(); UI.toast(e.message, 'err'); return reload(); }
+      const done = UI.overlay('<h2>Sending batch…</h2><div class="muted" id="sendProg">0 of ' + n(will) + ' sent. Please keep this tab open.</div>' +
+        '<button type="button" class="btn mt" id="sendStop">Stop after this round</button>');
+      const prog = document.getElementById('sendProg'), stopBtn = document.getElementById('sendStop');
+      let stop = false;
+      stopBtn.onclick = () => { stop = true; stopBtn.disabled = true; stopBtn.textContent = 'Stopping after this round…'; };
+      // Apps Script ends each run after a few minutes, so keep starting rounds until the confirmed number is sent
+      const sum = { sent: 0, failed: 0, skipped: 0, seconds: 0 };
+      let r = null;
+      try {
+        for (;;) {
+          const x = await api('sendBatch', { campaignId: c.campaignId, batchSize: will - sum.sent });
+          Object.keys(sum).forEach(k => sum[k] += x[k] || 0);
+          if (r && !x.stopReason) {   // a later round had nothing left to send
+            r = Object.assign({}, r, { quota: x.quota || r.quota, stopReason: x.message || (x.messages && x.messages.title) || 'Batch complete' });
+            break;
+          }
+          r = x;
+          const timedOut = /^Time limit/.test(x.stopReason || '');
+          if (!timedOut) break;
+          if (stop) { r.stopReason = 'Stopped by you'; break; }
+          if (!(x.sent || x.failed || x.skipped) || x.pendingLeft <= 0 || sum.sent >= will) break;
+          prog.textContent = n(sum.sent) + ' of ' + n(will) + ' sent. Next round is running, please keep this tab open.';
+        }
+      } catch (e) {
+        done();
+        UI.toast(e.message, 'err');
+        if (!r) return reload();
+        r.stopReason = 'Error: ' + e.message;
+      }
       done();
-      showSendResult(r, reload);
+      showSendResult(Object.assign({}, r, sum), reload);
+      const box = document.getElementById('bncRes');
+      if (box) checkBounces().then(x => { box.textContent = bounceText(x) + ' More can arrive later, use Check Bounces again.'; })
+        .catch(e => { box.textContent = 'Could not check bounces: ' + e.message; });
     });
   });
 
@@ -324,7 +362,7 @@
       body = '<div class="alert alert-info">' + esc(r.message) + '</div>';
     } else {
       body = '<div class="grid g-3 mb">' + st('send', 'c-green', n(r.sent), 'Sent') + st('fail', 'c-red', n(r.failed), 'Failed') + st('unsub', 'c-gray', n(r.skipped), 'Skipped / excluded') + '</div>' +
-        '<dl class="kv"><dt>Stopped because</dt><dd>' + esc(r.stopReason) + '</dd><dt>Pending left</dt><dd>' + n(r.pendingLeft) + '</dd><dt>Quota left today</dt><dd>' + n(r.quota.remaining) + '</dd><dt>Duration</dt><dd>' + r.seconds + ' s</dd></dl>' +
+        '<dl class="kv"><dt>Stopped because</dt><dd>' + esc(r.stopReason) + '</dd><dt>Pending left</dt><dd>' + n(r.pendingLeft) + '</dd><dt>Quota left today</dt><dd>' + n(r.quota.remaining) + '</dd><dt>Duration</dt><dd>' + r.seconds + ' s</dd><dt>Bounces</dt><dd id="bncRes">Checking the mailbox…</dd></dl>' +
         (r.unconfirmed ? '<div class="alert alert-warn mt">' + n(r.unconfirmed) + ' contact(s) unconfirmed - review on the campaign page.</div>' : '') +
         (r.limitReached ? '<div class="limit-box">' + icon('clock') + '<h2>' + esc(r.messages.title) + '</h2><p>' + esc(r.messages.line1) + '</p><p class="muted">' + esc(r.messages.line2) + '</p></div>' : '');
     }

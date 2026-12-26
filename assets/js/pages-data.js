@@ -239,6 +239,7 @@
     const state = { q: '', type: '', page: 1 };
     view.innerHTML = '<div class="alert alert-info">Only real delivery-failure notices count as bounces. Errors while sending (e.g. invalid address, Gmail errors) appear as <b>Failed</b> on the campaign, not here.</div>' +
       '<div class="grid g-3 mb" id="bc"></div><div class="toolbar"><input type="search" id="bq" placeholder="Search email or reason…"><select id="bt"><option value="">All types</option><option>Hard</option><option>Soft</option></select><div style="flex:1"></div>' +
+      '<span class="muted" id="bls"></span>' + (App.isAdmin() ? '<button class="btn btn-primary" id="bsync">' + icon('refresh') + 'Sync Bounces</button>' : '') +
       '<button class="btn" id="bx">' + icon('download') + 'Export</button></div><div class="card" id="bl">' + UI.loading() + '</div>';
     let last = null;
     const load = async () => {
@@ -247,6 +248,7 @@
         const r = await api('listBounces', state);
         if (!App.alive(seq)) return;
         last = r;
+        view.querySelector('#bls').textContent = r.lastSyncAt ? 'Last synced ' + ago(r.lastSyncAt) : 'Never synced';
         const c = r.counts;
         view.querySelector('#bc').innerHTML = card('alert', 'c-red', n((c.Hard || 0) + (c.Soft || 0)), 'Total bounces') + card('x', 'c-red', n(c.Hard || 0), 'Hard (excluded)') + card('clock', 'c-amber', n(c.Soft || 0), 'Soft (temporary)');
         if (!r.items.length) { box.innerHTML = UI.emptyState('No bounces recorded.', 'bounce'); return; }
@@ -259,6 +261,16 @@
     };
     view.querySelector('#bq').oninput = UI.debounce(e => { state.q = e.target.value; state.page = 1; load(); });
     view.querySelector('#bt').onchange = e => { state.type = e.target.value; state.page = 1; load(); };
+    const bs = view.querySelector('#bsync');
+    if (bs) bs.onclick = async () => {
+      bs.disabled = true; bs.innerHTML = '<span class="spinner white"></span> Syncing…';
+      try {
+        const r = await api('syncMailbox');
+        UI.toast('Sync done: ' + n(r.newBounces) + ' new bounces (' + n(r.hardBounces || 0) + ' hard).', 'ok');
+        App.refreshMeta(); load();
+      } catch (e) { UI.toast(e.message, 'err'); }
+      finally { bs.disabled = false; bs.innerHTML = icon('refresh') + 'Sync Bounces'; }
+    };
     view.querySelector('#bx').onclick = async () => {
       const rows = [['Email', 'Type', 'Bounced At', 'Reason', 'Campaign']];
       let page = 1, pages = 1;

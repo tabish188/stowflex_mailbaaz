@@ -216,7 +216,7 @@ function apiDashboard(p, user) {
   });
   finishStats_(s);
   const replies = readTable_('Replies').filter(function (r) { return canSee_(vis, r.CampaignID); });
-  const bounces = readTable_('Bounces').filter(function (r) { return canSee_(vis, r.CampaignID); });
+  const bounces = uniqueBounces_(readTable_('Bounces').filter(function (r) { return canSee_(vis, r.CampaignID); }));
   const unsubs = readTable_('Unsubscribes').filter(function (r) { return vis === null || canSee_(vis, r.CampaignID); });
 
   const usage = usageMap_();
@@ -270,7 +270,8 @@ function apiReports(p, user) {
   finishStats_(t);
   const days = Math.min(365, Math.max(7, num_(p.days, 30)));
   const bounceTypes = { Hard: 0, Soft: 0 };
-  readTable_('Bounces').forEach(function (b) { if (canSee_(vis, b.CampaignID)) bounceTypes[b.Type] = (bounceTypes[b.Type] || 0) + 1; });
+  uniqueBounces_(readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); }))
+    .forEach(function (b) { bounceTypes[b.Type] = (bounceTypes[b.Type] || 0) + 1; });
   return { campaigns: camps, totals: t, series: dailySeries_(usageMap_(), days), bounceTypes: bounceTypes };
 }
 
@@ -692,9 +693,20 @@ function bounceLite_(b) {
     type: b.Type, reason: b.Reason, bouncedAt: b.BouncedAt };
 }
 
+/** One row per contact: a delay notice followed by a failure notice is still one bounce. Hard wins, then the latest. */
+function uniqueBounces_(rows) {
+  const best = {};
+  rows.forEach(function (b) {
+    const k = b.ContactID || (b.CampaignID + '|' + normEmail_(b.Email));
+    const x = best[k];
+    if (!x || (b.Type === 'Hard' && x.Type !== 'Hard') || (b.Type === x.Type && b.BouncedAt > x.BouncedAt)) best[k] = b;
+  });
+  return Object.keys(best).map(function (k) { return best[k]; });
+}
+
 function apiListBounces(p, user) {
   const vis = visibleCampaignSet_(user);
-  let rows = readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); });
+  let rows = uniqueBounces_(readTable_('Bounces').filter(function (b) { return canSee_(vis, b.CampaignID); }));
   if (p.type) rows = rows.filter(function (b) { return b.Type === p.type; });
   if (p.q) {
     const q = String(p.q).toLowerCase();
@@ -705,6 +717,7 @@ function apiListBounces(p, user) {
   rows.forEach(function (b) { counts[b.Type] = (counts[b.Type] || 0) + 1; });
   const page = paginate_(rows, p.page, p.pageSize || 25);
   page.items = page.items.map(bounceLite_);
+  page.lastSyncAt = getSettings_().lastSyncAt;
   page.counts = counts;
   return page;
 }

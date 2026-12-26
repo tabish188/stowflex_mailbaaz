@@ -32,6 +32,34 @@ function bounceReason_(text) {
   return (hit.slice(0, 3).join(' | ') || lines.slice(0, 3).join(' ')).slice(0, 500);
 }
 
+/**
+ * True when a message is clearly older than our email. SentAt is saved just after Gmail accepts the email and
+ * Gmail dates have no milliseconds, so an instant bounce can look slightly older than the send. Allow 10 minutes.
+ */
+function beforeSend_(date, sentAt) {
+  return date.getTime() < new Date(sentAt).getTime() - 10 * 60 * 1000;
+}
+
+/** Addresses we emailed that this failure notice is about: header first, then the text, then the raw message. */
+function bouncedAddresses_(m, body, sentMap, mine) {
+  const EMAIL = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  function pick(text) {
+    const out = {};
+    (String(text || '').match(EMAIL) || []).map(normEmail_).forEach(function (e) { if (sentMap[e] && !mine[e]) out[e] = true; });
+    return out;
+  }
+  let hdr = '';
+  try { hdr = m.getHeader('X-Failed-Recipients') || ''; } catch (e) { }
+  let found = pick(hdr);
+  if (!Object.keys(found).length) found = pick(body);
+  if (!Object.keys(found).length) {
+    let raw = '';
+    try { raw = String(m.getRawContent() || '').slice(0, 200000); } catch (e) { }
+    found = pick((raw.match(/^(?:Final-Recipient|Original-Recipient|X-Failed-Recipients|To)[ \t]*:.*(?:\r?\n[ \t].*)*/gim) || []).join('\n'));
+  }
+  return found;
+}
+
 function syncMailbox_() {
   const cache = CacheService.getScriptCache();
   if (cache.get('sync_running')) throw appErr_('A mailbox sync is already running. Please wait a minute.', 409);
@@ -55,20 +83,58 @@ function syncMailbox_() {
       return { newReplies: 0, newBounces: 0, scanned: 0, message: 'Nothing has been sent yet.' };
     }
 
-    const seenReply = {}, seenBounce = {};
+    const seenReply = {}, seenBounce = {}, seenBounceMsg = {};
     readTable_('Replies', true).forEach(function (r) { seenReply[r.MessageID] = true; });
-    readTable_('Bounces', true).forEach(function (b) { seenBounce[b.MessageID + '|' + normEmail_(b.Email)] = true; });
+    readTable_('Bounces', true).forEach(function (b) { seenBounce[b.MessageID + '|' + normEmail_(b.Email)] = true; seenBounceMsg[b.MessageID] = true; });
 
     const newReplies = [], newBounces = [];
     let scanned = 0;
+    // stop reading in time to save what was found (Apps Script kills a run at 6 minutes)
+    const syncStarted = Date.now();
+    function outOfTime() { return Date.now() - syncStarted > 240000; }
     const now = nowIso_();
+
+    // ---- Bounces
+    const bq = 'newer_than:' + days + 'd (from:mailer-daemon OR from:postmaster OR subject:"Delivery Status Notification" ' +
+      'OR subject:Undeliverable OR subject:"Mail delivery failed" OR subject:"Undelivered Mail")';
+    for (let start = 0; start < 1000 && !outOfTime(); start += 100) {
+      const threads = GmailApp.search(bq, start, 100);
+      const msgs = threads.length ? GmailApp.getMessagesForThreads(threads) : [];
+      threads.forEach(function (th, ti) {
+        if (outOfTime()) return;
+        msgs[ti].forEach(function (m) {
+          scanned++;
+          if (seenBounceMsg[m.getId()]) return;         // already recorded
+          const fromRaw = String(m.getFrom()).toLowerCase();
+          const subj = String(m.getSubject() || '');
+          const isDsn = /mailer-daemon|postmaster/.test(fromRaw) ||
+            /(delivery status notification|undeliverable|mail delivery failed|undelivered mail|returned mail)/i.test(subj);
+          if (!isDsn) return;
+          const body = String(m.getPlainBody() || '');
+          const uniq = bouncedAddresses_(m, body, sentMap, mine);
+          const when = m.getDate().toISOString();
+          Object.keys(uniq).forEach(function (e) {
+            const key = m.getId() + '|' + e;
+            if (seenBounce[key]) return;
+            const c = sentMap[e];
+            if (beforeSend_(m.getDate(), c.SentAt)) return;
+            seenBounce[key] = true;
+            newBounces.push({ BounceID: newId_('BNC'), MessageID: m.getId(), Email: e, CampaignID: c.CampaignID,
+              ContactID: c.ContactID, Type: classifyBounce_(body), Reason: bounceReason_(body), BouncedAt: when, SyncedAt: now });
+          });
+        });
+      });
+      if (threads.length < 100) break;
+    }
 
     // ---- Replies
     const rq = 'in:inbox newer_than:' + days + 'd -from:me -from:mailer-daemon -from:postmaster';
-    for (let start = 0; start < 300; start += 100) {
+    for (let start = 0; start < 300 && !outOfTime(); start += 100) {
       const threads = GmailApp.search(rq, start, 100);
-      threads.forEach(function (th) {
-        th.getMessages().forEach(function (m) {
+      const msgs = threads.length ? GmailApp.getMessagesForThreads(threads) : [];
+      threads.forEach(function (th, ti) {
+        if (outOfTime()) return;
+        msgs[ti].forEach(function (m) {
           scanned++;
           const id = m.getId();
           if (seenReply[id]) return;
@@ -77,47 +143,11 @@ function syncMailbox_() {
           const c = sentMap[from];
           if (!c) return;
           const when = m.getDate();
-          if (when.toISOString() < c.SentAt) return;   // older than our email → not a reply to us
+          if (beforeSend_(when, c.SentAt)) return;   // older than our email → not a reply to us
           seenReply[id] = true;
           newReplies.push({ ReplyID: newId_('RPL'), MessageID: id, ThreadID: th.getId(), CampaignID: c.CampaignID,
             ContactID: c.ContactID, FromEmail: from, ToEmail: parseEmail_(m.getTo()) || me, Subject: m.getSubject(),
             Body: String(m.getPlainBody() || '').slice(0, 40000), ReceivedAt: when.toISOString(), SyncedAt: now, Read: 'false' });
-        });
-      });
-      if (threads.length < 100) break;
-    }
-
-    // ---- Bounces
-    const bq = 'newer_than:' + days + 'd (from:mailer-daemon OR from:postmaster OR subject:"Delivery Status Notification" ' +
-      'OR subject:Undeliverable OR subject:"Mail delivery failed" OR subject:"Undelivered Mail")';
-    for (let start = 0; start < 300; start += 100) {
-      const threads = GmailApp.search(bq, start, 100);
-      threads.forEach(function (th) {
-        th.getMessages().forEach(function (m) {
-          scanned++;
-          const fromRaw = String(m.getFrom()).toLowerCase();
-          const subj = String(m.getSubject() || '');
-          const isDsn = /mailer-daemon|postmaster/.test(fromRaw) ||
-            /(delivery status notification|undeliverable|mail delivery failed|undelivered mail|returned mail)/i.test(subj);
-          if (!isDsn) return;
-          const body = String(m.getPlainBody() || '');
-          let candidates = [];
-          let hdr = '';
-          try { hdr = m.getHeader('X-Failed-Recipients') || ''; } catch (e) { }
-          if (hdr) candidates = hdr.split(/[,\s]+/).map(normEmail_);
-          else candidates = (body.match(/[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []).map(normEmail_);
-          const uniq = {};
-          candidates.forEach(function (e) { if (e && sentMap[e] && !mine[e]) uniq[e] = true; });
-          const when = m.getDate().toISOString();
-          Object.keys(uniq).forEach(function (e) {
-            const key = m.getId() + '|' + e;
-            if (seenBounce[key]) return;
-            const c = sentMap[e];
-            if (when < c.SentAt) return;
-            seenBounce[key] = true;
-            newBounces.push({ BounceID: newId_('BNC'), MessageID: m.getId(), Email: e, CampaignID: c.CampaignID,
-              ContactID: c.ContactID, Type: classifyBounce_(body), Reason: bounceReason_(body), BouncedAt: when, SyncedAt: now });
-          });
         });
       });
       if (threads.length < 100) break;
